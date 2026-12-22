@@ -1,0 +1,7 @@
+.DS_Store
+# промежуточные файлы сборки
+android/build/
+*.idsig
+# кадры и кэш теста
+win/test/*.svg
+__pycache__/
