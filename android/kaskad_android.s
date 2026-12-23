@@ -2,9 +2,10 @@
 // Ассемблер ARM64 (AArch64, Linux/Android), сборка — ./build-android.sh.
 //
 // Рисует сам: пиксели пишутся прямо в буфер окна (ANativeWindow_lock),
-// текст — своим пиксельным шрифтом 5×7 с кириллицей (font.inc).
+// текст и значки — своим векторным шрифтом (font.inc): линии обводятся
+// круглым пером со сглаживанием, поэтому чёткие при любом размере экрана.
 // Управление: кнопки внизу экрана (← ↻ → ↓ ⤓), «‖ ПАУЗА» на панели;
-// клавиатура тоже работает: стрелки, WASD, пробел, P, R.
+// клавиатура тоже работает: стрелки, WASD, пробел, P, R, M (режим).
 //
 // x28 — база блока данных. Всё, что вызывает Android, сохраняет
 // регистры x19..x28 на входе (макрос ENTER) и восстанавливает на выходе.
@@ -25,6 +26,9 @@
         .equ ST_PAUSE, 40
         .equ ST_LAST,  48               // мс
         .equ ST_BOARD, 64
+        .equ ST_MODE,  44               // 0 — скорость растёт, 1 — постоянная
+        .equ ST_REC,   56               // рекорд для каждого режима
+        .equ ST_FD,    264              // файл с рекордами
         .equ ST_VIEW,  272
 
         .equ O_SHAPES, 480
@@ -61,6 +65,9 @@
         .equ O_TS,     792              // timespec
         .equ O_NUMBUF, 808
         .equ O_EVBUF,  824
+        .equ L_MODEY,  832              // кнопка режима, высота как у паузы
+
+        .equ GBUF, 512                  // сторона буфера покрытия для символа
 
         .equ K_BG, 0
         .equ K_GHOST, 8
@@ -85,6 +92,9 @@
         .equ T_PAUSED, 9
         .equ T_BTN, 10                  // 10..14
         .equ T_PAUSEBTN, 15
+        .equ T_REC, 16
+        .equ T_MODE, 17                 // 17 разгон, 18 ровно
+        .equ T_MODEBTN, 19
 
         .macro LA reg, sym
         adrp    \reg, \sym
@@ -284,6 +294,9 @@ clear_lines:
         mov     w12, #10
         udiv    w13, w11, w12
         add     w13, w13, #1
+        ldr     w12, [x28, #ST_MODE]    // без ускорения уровень всегда 1
+        cmp     w12, #0
+        csinc   w13, w13, wzr, eq
         stp     w11, w13, [x28, #ST_LINES]
 9:      ret
 
@@ -296,7 +309,10 @@ lock_piece:
         bl      cells
         bl      clear_lines
         bl      spawn
-        bl      set_last
+        ldr     w9, [x28, #ST_OVER]
+        cbz     w9, 1f
+        bl      commit_rec              // проигрыш: запомнить результат
+1:      bl      set_last
         ldp     x29, x30, [sp], #16
         ret
 
@@ -318,6 +334,43 @@ new_game:
         bl      set_last
         ldp     x29, x30, [sp], #16
         ret
+
+// Рекорды: два числа (по режимам) в файле, который открыт всю игру.
+load_rec:
+        ldr     w0, [x28, #ST_FD]
+        add     x1, x28, #ST_REC
+        mov     x2, #8
+        mov     x3, #0
+        b       pread
+
+// commit_rec(): если счёт больше рекорда этого режима — записать
+commit_rec:
+        stp     x19, x30, [sp, #-16]!
+        bl      load_rec                // мог обновиться в другой копии игры
+        add     x19, x28, #ST_REC
+        ldr     w9, [x28, #ST_MODE]
+        ldr     w10, [x19, w9, uxtw #2]
+        ldr     w11, [x28, #ST_SCORE]
+        cmp     w11, w10
+        b.ls    1f
+        str     w11, [x19, w9, uxtw #2]
+        ldr     w0, [x28, #ST_FD]
+        mov     x1, x19
+        mov     x2, #8
+        mov     x3, #0
+        bl      pwrite
+1:      ldp     x19, x30, [sp], #16
+        ret
+
+// switch_mode(): другой режим и новая игра
+switch_mode:
+        str     x30, [sp, #-16]!
+        bl      commit_rec
+        ldr     w9, [x28, #ST_MODE]
+        eor     w9, w9, #1
+        str     w9, [x28, #ST_MODE]
+        ldr     x30, [sp], #16
+        b       new_game
 
 build_view:
         stp     x19, x30, [sp, #-16]!
@@ -356,7 +409,18 @@ do_action:
         mov     w19, w0
         mov     w9, #1
         str     w9, [x28, #O_DIRTY]
+        cmp     w19, #'m'               // смена режима; в разгар игры — сначала пауза
+        b.ne    22f
+        ldr     w9, [x28, #ST_SCORE]
+        cbz     w9, 21f
         ldp     w9, w10, [x28, #ST_OVER]
+        orr     w9, w9, w10
+        cbnz    w9, 21f
+        mov     w19, #'p'
+        b       22f
+21:     bl      switch_mode
+        b       9f
+22:     ldp     w9, w10, [x28, #ST_OVER]
         cbz     w9, 1f
         cmp     w19, #'r'               // после проигрыша — только заново
         b.ne    9f
@@ -447,12 +511,41 @@ fill:
         b.ne    5b
 9:      ret
 
+// blend(w0 x, w1 y, w2 покрытие 0..255, w4 цвет): смешать пиксель с тем, что под ним.
+// Меняет только x9..x12 и v16..v19.
+blend:
+        ldr     w9, [x28, #L_SW]
+        ldr     w10, [x28, #L_SH]
+        cmp     w0, w9                  // беззнаково: ловит и отрицательные
+        b.hs    1f
+        cmp     w1, w10
+        b.hs    1f
+        ldr     w9, [x28, #L_STRIDE]
+        ldr     x10, [x28, #O_BITS]
+        madd    w9, w1, w9, w0
+        add     x10, x10, w9, uxtw #2
+        add     w11, w2, w2, lsr #7     // 0..256
+        mov     w12, #256
+        sub     w12, w12, w11
+        ldr     s16, [x10]
+        fmov    s17, w4
+        ushll   v16.8h, v16.8b, #0
+        ushll   v17.8h, v17.8b, #0
+        dup     v18.8h, w11
+        dup     v19.8h, w12
+        mul     v16.8h, v16.8h, v19.8h
+        mla     v16.8h, v17.8h, v18.8h
+        shrn    v16.8b, v16.8h, #8
+        str     s16, [x10]
+1:      ret
+
 // fill_round(w0 x, w1 y, w2 ширина, w3 высота, w4 цвет, w5 радиус)
 fill_round:
-        stp     x19, x30, [sp, #-64]!
+        stp     x19, x30, [sp, #-80]!
         stp     x20, x21, [sp, #16]
         stp     x22, x23, [sp, #32]
         stp     x24, x25, [sp, #48]
+        stp     x26, x27, [sp, #64]
         mov     w19, w0
         mov     w20, w1
         mov     w21, w2
@@ -468,46 +561,186 @@ fill_round:
         mov     w25, #0                 // строка
 1:      cmp     w25, w22
         b.ge    9f
-        mov     w9, #-1                 // расстояние до края по вертикали
-        cmp     w25, w24
-        b.ge    2f
-        mov     w9, w25
-        b       3f
-2:      sub     w10, w22, w25
-        sub     w10, w10, #1
-        cmp     w10, w24
-        b.ge    3f
-        mov     w9, w10
-3:      mov     w11, #0                 // отступ строки в углу
-        tbnz    w9, #31, 5f
-        sub     w12, w24, w9
-        lsl     w12, w12, #1
-        sub     w12, w12, #1
-        mul     w12, w12, w12
-        mul     w13, w24, w24
-        lsl     w13, w13, #2
-4:      cmp     w11, w24
+        sub     w9, w22, w25            // расстояние до ближнего края, строк
+        sub     w9, w9, #1
+        cmp     w25, w9
+        csel    w27, w25, w9, lt
+        mov     w26, #0                 // отступ сплошной части в углу
+2:      cmp     w27, w24
         b.ge    5f
-        sub     w14, w24, w11
-        lsl     w14, w14, #1
-        sub     w14, w14, #1
-        madd    w14, w14, w14, w12
-        cmp     w14, w13
-        b.le    5f
-        add     w11, w11, #1
-        b       4b
-5:      add     w0, w19, w11
+        cmp     w26, w24
+        b.ge    5f
+        fmov    s0, #0.5                // покрытие = r + 0,5 − расстояние до центра дуги
+        sub     w9, w24, w26
+        sub     w10, w24, w27
+        scvtf   s1, w9
+        scvtf   s2, w10
+        fsub    s1, s1, s0
+        fsub    s2, s2, s0
+        fmul    s1, s1, s1
+        fmadd   s1, s2, s2, s1
+        fsqrt   s1, s1
+        scvtf   s3, w24
+        fadd    s3, s3, s0
+        fsub    s3, s3, s1
+        mov     w9, #255
+        scvtf   s0, w9
+        fmul    s3, s3, s0
+        fcvtns  w2, s3
+        cmp     w2, #255
+        b.ge    5f
+        cmp     w2, #0
+        b.le    4f
+        mov     w4, w23                 // левый и правый край строки
+        add     w0, w19, w26
         add     w1, w20, w25
-        sub     w2, w21, w11, lsl #1
+        bl      blend
+        add     w0, w19, w21
+        sub     w0, w0, w26
+        sub     w0, w0, #1
+        bl      blend
+4:      add     w26, w26, #1
+        b       2b
+5:      add     w0, w19, w26
+        add     w1, w20, w25
+        sub     w2, w21, w26, lsl #1
         mov     w3, #1
         mov     w4, w23
         bl      fill
         add     w25, w25, #1
         b       1b
-9:      ldp     x24, x25, [sp, #48]
+9:      ldp     x26, x27, [sp, #64]
+        ldp     x24, x25, [sp, #48]
         ldp     x22, x23, [sp, #32]
         ldp     x20, x21, [sp, #16]
-        ldp     x19, x30, [sp], #64
+        ldp     x19, x30, [sp], #80
+        ret
+
+// cell_mask(w0 сторона) -> w0: сторона угла n; в cbuf — покрытие пикселей левого
+// верхнего угла n×n (шаг строки 128). Край берётся из таблицы squircle в 16 точках
+// по высоте каждого пикселя. Угол для той же стороны второй раз не считается.
+cell_mask:
+        LA      x9, cbuf
+        ldr     w10, [x9, #-16]
+        cmp     w10, w0
+        b.ne    1f
+        ldr     w0, [x9, #-12]
+        ret
+1:      str     w0, [x9, #-16]
+        scvtf   s0, w0                  // s0 — сторона, s1 — шаг по таблице на пиксель
+        LA      x10, edge
+        ldr     s1, [x10], #4           // x10 — таблица
+        fdiv    s1, s1, s0
+        mov     w11, #64
+        scvtf   s2, w11
+        fdiv    s3, s2, s1
+        fcvtps  w12, s3                 // n
+        cmp     w12, #128
+        mov     w11, #128
+        csel    w12, w12, w11, le
+        str     w12, [x9, #-12]
+        fmov    s4, #1.0
+        movi    d5, #0
+        fmov    s6, #0.25
+        fmul    s6, s6, s6              // 1/16 — шаг по высоте
+        fmov    s7, #0.5
+        fmul    s7, s7, s6
+        mov     w11, #255
+        scvtf   s23, w11
+        fmul    s23, s23, s6
+        mov     w13, #0                 // строка
+2:      mov     w14, #0                 // столбец
+        add     x11, x9, x13, lsl #7
+3:      scvtf   s16, w13
+        fadd    s16, s16, s7            // глубина
+        add     w15, w14, #1
+        scvtf   s17, w15                // правый край пикселя
+        movi    d18, #0
+        mov     w15, #16
+4:      fmul    s19, s16, s1
+        fcvtzs  w16, s19
+        cmp     w16, #63
+        b.gt    5f                      // ниже угла край прямой
+        scvtf   s20, w16
+        fsub    s19, s19, s20
+        add     x17, x10, x16, lsl #2
+        ldp     s20, s21, [x17]
+        fsub    s21, s21, s20
+        fmadd   s20, s21, s19, s20
+        fmsub   s20, s20, s0, s17       // сколько пикселя правее края
+        fmax    s20, s20, s5
+        fmin    s20, s20, s4
+        fadd    s18, s18, s20
+        b       6f
+5:      fadd    s18, s18, s4
+6:      fadd    s16, s16, s6
+        subs    w15, w15, #1
+        b.ne    4b
+        fmul    s18, s18, s23
+        fcvtns  w16, s18
+        strb    w16, [x11, x14]
+        add     w14, w14, #1
+        cmp     w14, w12
+        b.lt    3b
+        add     w13, w13, #1
+        cmp     w13, w12
+        b.lt    2b
+        mov     w0, w12
+        ret
+
+// cell(w0 x, w1 y, w2 сторона, w4 цвет): ячейка с плавными углами, как у Apple
+cell:
+        stp     x19, x30, [sp, #-80]!
+        stp     x20, x21, [sp, #16]
+        stp     x22, x23, [sp, #32]
+        stp     x24, x25, [sp, #48]
+        stp     x26, x27, [sp, #64]
+        mov     w19, w0
+        mov     w20, w1
+        mov     w21, w2
+        mov     w23, w4
+        mov     w0, w2
+        bl      cell_mask
+        mov     w24, w0
+        LA      x22, cbuf
+        mov     w25, #0                 // строка
+1:      sub     w9, w21, w25            // расстояние до ближнего края
+        sub     w9, w9, #1
+        cmp     w25, w9
+        csel    w9, w25, w9, lt
+        mov     w26, #0                 // отступ сплошной части
+        cmp     w9, w24
+        b.ge    4f
+        add     x27, x22, x9, lsl #7
+2:      ldrb    w2, [x27, x26]
+        cmp     w2, #255
+        b.eq    4f
+        cbz     w2, 3f
+        mov     w4, w23                 // левый и правый край строки
+        add     w0, w19, w26
+        add     w1, w20, w25
+        bl      blend
+        add     w0, w19, w21
+        sub     w0, w0, w26
+        sub     w0, w0, #1
+        bl      blend
+3:      add     w26, w26, #1
+        cmp     w26, w24
+        b.lt    2b
+4:      add     w0, w19, w26
+        add     w1, w20, w25
+        sub     w2, w21, w26, lsl #1
+        mov     w3, #1
+        mov     w4, w23
+        bl      fill
+        add     w25, w25, #1
+        cmp     w25, w21
+        b.lt    1b
+        ldp     x26, x27, [sp, #64]
+        ldp     x24, x25, [sp, #48]
+        ldp     x22, x23, [sp, #32]
+        ldp     x20, x21, [sp, #16]
+        ldp     x19, x30, [sp], #80
         ret
 
 // str_nth(w0) -> x0: N-я строка (с 1); строки кончаются байтом 0xFF
@@ -522,67 +755,215 @@ str_nth:
 2:      mov     x0, x9
         ret
 
-// draw_str(x0 строка, w1 x, w2 y, w3 масштаб, w4 цвет)
-draw_str:
-        stp     x19, x30, [sp, #-80]!
+// glyph(w0 номер символа) -> x0: описание символа (см. gen_font.py)
+glyph:
+        LA      x9, glyphs
+        ldrh    w10, [x9, w0, uxtw #1]
+        add     x0, x9, x10
+        ret
+
+// draw_glyph(x0 описание, w1 x, w2 y, w3 масштаб, w4 цвет)
+// Сначала в буфер покрытия обводятся все отрезки (из перекрывающихся берётся
+// больший), потом буфер смешивается с кадром: стыки линий не видны.
+draw_glyph:
+        stp     x19, x30, [sp, #-64]!
         stp     x20, x21, [sp, #16]
         stp     x22, x23, [sp, #32]
         stp     x24, x25, [sp, #48]
-        stp     x26, x27, [sp, #64]
-        mov     x19, x0
-        mov     w20, w1
-        mov     w21, w2
-        mov     w22, w3
-        mov     w23, w4
-1:      ldrb    w24, [x19], #1
-        cmp     w24, #0xFF
-        b.eq    9f
-        LA      x9, glyphs
-        mov     w10, #7
-        umaddl  x25, w24, w10, x9
-        mov     w26, #0                 // строка символа
-2:      mov     w27, #0                 // столбец
-3:      ldrb    w9, [x25, w26, uxtw]
-        mov     w10, #4
-        sub     w10, w10, w27
-        lsr     w9, w9, w10
-        tbz     w9, #0, 4f
-        madd    w0, w27, w22, w20
-        madd    w1, w26, w22, w21
-        mov     w2, w22
-        mov     w3, w22
-        mov     w4, w23
-        bl      fill
-4:      add     w27, w27, #1
-        cmp     w27, #5
-        b.lt    3b
-        add     w26, w26, #1
-        cmp     w26, #7
-        b.lt    2b
-        add     w9, w22, w22, lsl #1    // шаг 6 × масштаб
-        add     w20, w20, w9, lsl #1
-        b       1b
-9:      ldp     x26, x27, [sp, #64]
+        mov     w9, #45                 // больше не поместится в буфер
+        cmp     w3, w9
+        csel    w3, w3, w9, le
+        mov     w19, w4
+        add     w9, w3, w3, lsl #1      // поле вокруг: 1,5 единицы и 2 пикселя
+        lsr     w9, w9, #1
+        add     w9, w9, #2
+        sub     w20, w1, w9             // угол буфера на экране
+        sub     w21, w2, w9
+        ldrsh   w10, [x0], #2           // ширина с просветом
+        mul     w10, w10, w3
+        lsr     w10, w10, #8
+        add     w22, w10, w9, lsl #1    // размер буфера
+        lsl     w10, w3, #3
+        sub     w10, w10, w3
+        add     w23, w10, w9, lsl #1
+        LA      x24, gbuf
+
+        mov     w10, #0                 // очистить нужную часть
+        movi    v0.16b, #0
+1:      add     x11, x24, x10, lsl #9
+        mov     w12, w22
+2:      str     q0, [x11], #16
+        subs    w12, w12, #16
+        b.gt    2b
+        add     w10, w10, #1
+        cmp     w10, w23
+        b.lt    1b
+
+        scvtf   s20, w9                 // s20 — поле, s21 — масштаб точек
+        scvtf   s21, w3
+        mov     w10, #256
+        scvtf   s0, w10
+        fdiv    s21, s21, s0
+        ldrsh   w10, [x0], #2           // s22 — радиус пера + 0,5
+        scvtf   s22, w10
+        fmul    s22, s22, s21
+        fmov    s23, #0.5
+        fadd    s22, s22, s23
+        mov     w10, #255
+        scvtf   s24, w10
+        movi    d25, #0
+
+3:      ldrsh   w25, [x0], #2           // ломаная: число точек
+        cbz     w25, 8f
+        ldrsh   w9, [x0], #2
+        ldrsh   w10, [x0], #2
+        scvtf   s0, w9
+        scvtf   s1, w10
+        fmadd   s0, s0, s21, s20
+        fmadd   s1, s1, s21, s20
+4:      subs    w25, w25, #1
+        b.eq    3b
+        ldrsh   w9, [x0], #2            // отрезок s0, s1 → s2, s3
+        ldrsh   w10, [x0], #2
+        scvtf   s2, w9
+        scvtf   s3, w10
+        fmadd   s2, s2, s21, s20
+        fmadd   s3, s3, s21, s20
+        fmin    s4, s0, s2              // прямоугольник вокруг него, в границах буфера
+        fsub    s4, s4, s22
+        fcvtms  w9, s4
+        fmax    s4, s0, s2
+        fadd    s4, s4, s22
+        fcvtps  w10, s4
+        fmin    s4, s1, s3
+        fsub    s4, s4, s22
+        fcvtms  w11, s4
+        fmax    s4, s1, s3
+        fadd    s4, s4, s22
+        fcvtps  w12, s4
+        cmp     w9, #0
+        csel    w9, w9, wzr, ge
+        cmp     w11, #0
+        csel    w11, w11, wzr, ge
+        cmp     w10, w22
+        csel    w10, w10, w22, le
+        cmp     w12, w23
+        csel    w12, w12, w23, le
+        fsub    s5, s2, s0              // направление и 1 / длина²
+        fsub    s6, s3, s1
+        fmul    s7, s5, s5
+        fmadd   s7, s6, s6, s7
+        fcmp    s7, #0.0
+        fmov    s16, #1.0
+        fcsel   s7, s16, s7, eq         // точка: отрезок нулевой длины
+        fdiv    s7, s16, s7
+5:      cmp     w11, w12
+        b.ge    7f
+        add     x13, x24, x11, lsl #9
+        add     x13, x13, w9, uxtw
+        scvtf   s17, w11
+        fadd    s17, s17, s23
+        fsub    s17, s17, s1
+        mov     w14, w9
+6:      cmp     w14, w10
+        b.ge    61f
+        scvtf   s18, w14
+        fadd    s18, s18, s23
+        fsub    s18, s18, s0
+        fmul    s19, s18, s5            // ближайшая точка отрезка, 0..1
+        fmadd   s19, s17, s6, s19
+        fmul    s19, s19, s7
+        fmax    s19, s19, s25
+        fmin    s19, s19, s16
+        fmsub   s26, s19, s5, s18
+        fmsub   s27, s19, s6, s17
+        fmul    s26, s26, s26
+        fmadd   s26, s27, s27, s26
+        fsqrt   s26, s26
+        fsub    s26, s22, s26           // покрытие 0..1
+        fmax    s26, s26, s25
+        fmin    s26, s26, s16
+        fmul    s26, s26, s24
+        fcvtns  w15, s26
+        ldrb    w16, [x13]
+        cmp     w15, w16
+        csel    w15, w15, w16, hi
+        strb    w15, [x13], #1
+        add     w14, w14, #1
+        b       6b
+61:     add     w11, w11, #1
+        b       5b
+7:      fmov    s0, s2
+        fmov    s1, s3
+        b       4b
+
+8:      mov     w25, #0                 // буфер — на экран
+        mov     w4, w19
+81:     add     x13, x24, x25, lsl #9
+        mov     w14, #0
+82:     ldrb    w2, [x13], #1
+        cbz     w2, 83f
+        add     w0, w20, w14
+        add     w1, w21, w25
+        bl      blend
+83:     add     w14, w14, #1
+        cmp     w14, w22
+        b.lt    82b
+        add     w25, w25, #1
+        cmp     w25, w23
+        b.lt    81b
         ldp     x24, x25, [sp, #48]
         ldp     x22, x23, [sp, #32]
         ldp     x20, x21, [sp, #16]
-        ldp     x19, x30, [sp], #80
+        ldp     x19, x30, [sp], #64
+        ret
+
+// draw_str(x0 строка, w1 x, w2 y, w3 масштаб, w4 цвет)
+draw_str:
+        stp     x19, x30, [sp, #-64]!
+        stp     x20, x21, [sp, #16]
+        stp     x22, x23, [sp, #32]
+        str     x24, [sp, #48]
+        mov     x19, x0
+        lsl     w20, w1, #8             // x в 1/256 пикселя
+        mov     w21, w2
+        mov     w22, w3
+        mov     w23, w4
+1:      ldrb    w0, [x19], #1
+        cmp     w0, #0xFF
+        b.eq    9f
+        bl      glyph
+        ldrsh   w24, [x0]               // ширина с просветом
+        asr     w1, w20, #8
+        mov     w2, w21
+        mov     w3, w22
+        mov     w4, w23
+        bl      draw_glyph
+        madd    w20, w24, w22, w20
+        b       1b
+9:      ldr     x24, [sp, #48]
+        ldp     x22, x23, [sp, #32]
+        ldp     x20, x21, [sp, #16]
+        ldp     x19, x30, [sp], #64
         ret
 
 // draw_center(x0 строка, w1 центр x, w2 y, w3 масштаб, w4 цвет)
 draw_center:
-        mov     x9, x0
-        mov     w10, #0
-1:      ldrb    w11, [x9], #1
-        cmp     w11, #0xFF
+        mov     x13, x0
+        mov     x14, x0
+        mov     x15, x30
+        mov     w12, #-256              // просвет после последней буквы не считается
+1:      ldrb    w0, [x14], #1
+        cmp     w0, #0xFF
         b.eq    2f
-        add     w10, w10, #1
+        bl      glyph
+        ldrsh   w11, [x0]
+        add     w12, w12, w11
         b       1b
-2:      mov     w11, #6
-        mul     w10, w10, w11
-        sub     w10, w10, #1
-        mul     w10, w10, w3
-        sub     w1, w1, w10, lsr #1
+2:      mul     w12, w12, w3
+        sub     w1, w1, w12, asr #9
+        mov     x0, x13
+        mov     x30, x15
         b       draw_str
 
 // num_str(w0) -> x0: число цифрами шрифта (цифра d — символ d+1)
@@ -681,12 +1062,15 @@ layout:
         cmp     w9, w10
         csel    w9, w9, w10, le
         str     w9, [x28, #L_MC]
-        lsl     w9, w8, #1              // кнопка паузы: высота 2 клетки
+        add     w9, w8, w8, lsr #1      // кнопка паузы: высота 1,5 клетки
         str     w9, [x28, #L_PAUSEH]
         mov     w10, #H
         madd    w10, w8, w10, w13
         sub     w10, w10, w9
         str     w10, [x28, #L_PAUSEY]
+        sub     w10, w10, w9            // над ней — кнопка режима
+        sub     w10, w10, w8, lsr #2
+        str     w10, [x28, #L_MODEY]
         ret
 
 // draw(): нарисовать кадр, если окно есть
@@ -764,7 +1148,8 @@ draw:
         mov     w2, w9
         mov     w3, w9
         COL     w4, K_DOT
-        bl      fill
+        lsr     w5, w2, #1
+        bl      fill_round
         b       4f
 3:      mov     w9, #14                 // блок: зазор и скругление
         udiv    w9, w21, w9
@@ -772,13 +1157,10 @@ draw:
         add     w0, w0, w9
         add     w1, w1, w9
         sub     w2, w21, w9, lsl #1
-        mov     w3, w2
         adrp    x10, colors
         add     x10, x10, :lo12:colors
         ldr     w4, [x10, w27, uxtw #2]
-        mov     w10, #5
-        udiv    w5, w21, w10
-        bl      fill_round
+        bl      cell
 4:      add     w26, w26, #1
         cmp     w26, #W
         b.lt    2b
@@ -871,16 +1253,60 @@ draw:
         madd    w1, w25, w11, w20
         madd    w1, w9, w10, w1
         sub     w2, w10, #2
-        mov     w3, w2
         adrp    x11, colors
         add     x11, x11, :lo12:colors
         ldr     w4, [x11, w26, uxtw #2]
-        mov     w11, #5
-        udiv    w5, w10, w11
-        bl      fill_round
+        bl      cell
 6:      add     w21, w21, #1
         cmp     w21, #8
         b.lt    5b
+
+        ldr     w0, [x28, #ST_MODE]     // режим — под заголовком
+        add     w0, w0, #T_MODE
+        mov     w1, w22
+        add     w2, w20, w25
+        mov     w3, w24
+        COL     w4, K_DIM
+        bl      label
+        mov     w0, #T_REC              // рекорд
+        mov     w1, w22
+        mov     w9, #29
+        mul     w2, w25, w9
+        add     w2, w20, w2, lsr #1
+        mov     w3, w24
+        COL     w4, K_DIM
+        bl      label
+        add     x9, x28, #ST_REC
+        ldr     w10, [x28, #ST_MODE]
+        ldr     w0, [x9, w10, uxtw #2]
+        bl      num_str
+        mov     w1, w22
+        mov     w9, #31
+        mul     w2, w25, w9
+        add     w2, w20, w2, lsr #1
+        mov     w3, w24
+        COL     w4, K_BRIGHT
+        bl      draw_str
+
+        mov     w0, w22                 // кнопка режима
+        ldr     w1, [x28, #L_MODEY]
+        mov     w2, w23
+        ldr     w3, [x28, #L_PAUSEH]
+        COL     w4, K_BTN
+        ldr     w5, [x28, #L_C]
+        lsr     w5, w5, #1
+        bl      fill_round
+        mov     w0, #T_MODEBTN
+        bl      str_nth
+        add     w1, w22, w23, lsr #1
+        ldr     w2, [x28, #L_MODEY]
+        ldr     w3, [x28, #L_PAUSEH]
+        mov     w9, #7
+        msub    w3, w24, w9, w3
+        add     w2, w2, w3, lsr #1
+        mov     w3, w24
+        COL     w4, K_BTNTXT
+        bl      draw_center
 
         mov     w0, w22                 // кнопка паузы
         ldr     w1, [x28, #L_PAUSEY]
@@ -995,6 +1421,17 @@ draw:
 
 // touch_action(w0 x, w1 y) -> w0 действие или 0
 touch_action:
+        ldr     w9, [x28, #L_PX]        // кнопка режима — в любом состоянии
+        cmp     w0, w9
+        b.lt    10f
+        ldr     w9, [x28, #L_MODEY]
+        ldr     w10, [x28, #L_PAUSEH]
+        sub     w9, w1, w9
+        cmp     w9, w10                 // беззнаково: ловит и «выше»
+        b.hs    10f
+        mov     w0, #'m'
+        ret
+10:
         ldp     w9, w10, [x28, #ST_OVER]
         cbz     w9, 1f
         mov     w0, #'r'                // проигрыш: касание — новая игра
@@ -1196,6 +1633,7 @@ cb_queue_destroyed:
 
 cb_pause:                               // свернули — игра на паузу
         ENTER
+        bl      commit_rec              // процесс могут закрыть без предупреждения
         ldp     w9, w10, [x28, #ST_OVER]
         orr     w9, w9, w10
         cbnz    w9, 1f
@@ -1232,6 +1670,7 @@ ANativeActivity_onCreate:               // (activity, savedState, savedStateSize
         str     x10, [x9, #88]
         adr     x10, cb_queue_destroyed
         str     x10, [x9, #96]
+        ldr     x19, [x0, #32]          // internalDataPath
 
         ldr     w9, [x28, #ST_RNG]      // первая игра (процесс может жить дольше окна)
         cbnz    w9, 1f
@@ -1239,9 +1678,24 @@ ANativeActivity_onCreate:               // (activity, savedState, savedStateSize
         eor     x0, x0, x0, lsr #32
         orr     w0, w0, #1
         str     w0, [x28, #ST_RNG]
+        mov     w20, #-1                // файл с рекордами в папке приложения
+        mov     x0, x19
+        bl      chdir
+        cbnz    w0, 2f
+        LA      x0, recfile
+        mov     w1, #0x42               // O_RDWR | O_CREAT
+        mov     w2, #0600
+        bl      open
+        mov     w20, w0
+2:      str     w20, [x28, #ST_FD]
+        bl      load_rec
         bl      new_game
 
-1:      bl      ALooper_forThread       // таймер 60 Гц через timerfd в цикле событий
+1:      ldr     w9, [x28, #ST_SCORE]    // Android может пересоздать окно сразу после
+        cbnz    w9, 3f                  // запуска: нетронутую партию не держим на паузе
+        str     wzr, [x28, #ST_PAUSE]
+        bl      set_last
+3:      bl      ALooper_forThread       // таймер 60 Гц через timerfd в цикле событий
         str     x0, [x28, #O_LOOPER]
         mov     w0, #1                  // CLOCK_MONOTONIC
         mov     w1, #0x800              // TFD_NONBLOCK
@@ -1285,12 +1739,19 @@ data:   .space  480
         .byte   0, -1, 1, -2, 2
         .org    O_KEYTAB                // код клавиши Android → действие
         .byte   21, 'a', 22, 'd', 20, 's', 19, 'w', 62, ' '
-        .byte   29, 'a', 32, 'd', 47, 's', 51, 'w', 44, 'p', 46, 'r'
+        .byte   29, 'a', 32, 'd', 47, 's', 51, 'w', 44, 'p', 46, 'r', 41, 'm'
         .byte   0xFF
         .org    L_SW
-        .space  O_EVBUF + 8 - L_SW
+        .space  L_MODEY + 4 - L_SW
 
         .section .rodata
+recfile: .asciz "records"
 btnact: .ascii  "awds "                 // кнопки: ← ↻ → ↓ ⤓
 
         .include "font.inc"
+
+        .bss
+        .p2align 4
+        .space  16                      // сторона ячейки и угла в cbuf
+cbuf:   .space  128*128                 // покрытие пикселей угла ячейки
+gbuf:   .space  GBUF*GBUF               // покрытие пикселей символа, 0..255
